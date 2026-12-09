@@ -30,6 +30,7 @@ use std::ptr;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HLOCAL;
@@ -61,8 +62,11 @@ use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_SWITCHDESKTOP;
 use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_WRITE_DAC;
 use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_WRITE_OWNER;
 use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_WRITEOBJECTS;
+use windows_sys::Win32::System::StationsAndDesktops::GetProcessWindowStation;
+use windows_sys::Win32::System::StationsAndDesktops::GetUserObjectInformationW;
 use windows_sys::Win32::System::StationsAndDesktops::HDESK;
 use windows_sys::Win32::System::StationsAndDesktops::OpenDesktopW;
+use windows_sys::Win32::System::StationsAndDesktops::UOI_NAME;
 
 const PRIVATE_DESKTOP_PREFIX: &str = "CodexSandboxDesktop-";
 
@@ -214,8 +218,9 @@ impl LaunchDesktop {
     }
 
     pub fn prepare(logs_base_dir: Option<&Path>) -> Result<Self> {
+        let window_station = current_window_station_name()?;
         let private_desktop = PrivateDesktop::create(logs_base_dir)?;
-        let startup_name = to_wide(format!("Winsta0\\{}", private_desktop.name));
+        let startup_name = format_startup_desktop_name(&window_station, &private_desktop.name)?;
         Ok(Self {
             _private_desktop: private_desktop,
             startup_name,
@@ -234,6 +239,7 @@ impl LaunchDesktop {
         {
             anyhow::bail!("invalid private desktop name");
         }
+        let window_station = current_window_station_name()?;
         let name_wide = to_wide(name);
         let handle = unsafe {
             OpenDesktopW(
@@ -246,12 +252,14 @@ impl LaunchDesktop {
         if handle.is_null() {
             anyhow::bail!("OpenDesktopW failed: {}", unsafe { GetLastError() });
         }
+        let private_desktop = PrivateDesktop {
+            handle,
+            name: name.to_owned(),
+        };
+        let startup_name = format_startup_desktop_name(&window_station, &private_desktop.name)?;
         Ok(Self {
-            _private_desktop: PrivateDesktop {
-                handle,
-                name: name.to_owned(),
-            },
-            startup_name: to_wide(format!("Winsta0\\{name}")),
+            _private_desktop: private_desktop,
+            startup_name,
         })
     }
 
@@ -465,6 +473,83 @@ impl Drop for PrivateDesktop {
             }
         }
     }
+}
+
+fn current_window_station_name() -> Result<String> {
+    let window_station = unsafe { GetProcessWindowStation() };
+    if window_station.is_null() {
+        let err = unsafe { GetLastError() };
+        anyhow::bail!("GetProcessWindowStation failed: {err}");
+    }
+
+    let mut bytes_needed = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            window_station,
+            UOI_NAME,
+            ptr::null_mut(),
+            /*nlength*/ 0,
+            &mut bytes_needed,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            anyhow::bail!("GetUserObjectInformationW(UOI_NAME) size query failed: {err}");
+        }
+    }
+    if bytes_needed == 0 || !bytes_needed.is_multiple_of(2) {
+        anyhow::bail!(
+            "GetUserObjectInformationW(UOI_NAME) returned invalid byte length: {bytes_needed}"
+        );
+    }
+
+    let mut wide = vec![0u16; (bytes_needed as usize) / 2];
+    let mut actual_bytes = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            window_station,
+            UOI_NAME,
+            wide.as_mut_ptr().cast::<c_void>(),
+            bytes_needed,
+            &mut actual_bytes,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        anyhow::bail!("GetUserObjectInformationW(UOI_NAME) failed: {err}");
+    }
+
+    decode_window_station_name(&wide, actual_bytes)
+}
+
+fn decode_window_station_name(wide: &[u16], bytes_written: u32) -> Result<String> {
+    if bytes_written == 0
+        || !bytes_written.is_multiple_of(2)
+        || (bytes_written as usize) > std::mem::size_of_val(wide)
+    {
+        anyhow::bail!("invalid window station name byte length: {bytes_written}");
+    }
+
+    let mut units = &wide[..(bytes_written as usize) / 2];
+    while let Some((&0, rest)) = units.split_last() {
+        units = rest;
+    }
+    let name = String::from_utf16(units)?;
+    if name.is_empty() || name.contains('\0') || name.contains('\\') {
+        anyhow::bail!("invalid window station name: {name:?}");
+    }
+    Ok(name)
+}
+
+fn format_startup_desktop_name(window_station: &str, desktop_name: &str) -> Result<Vec<u16>> {
+    if window_station.is_empty() || window_station.contains('\0') || window_station.contains('\\') {
+        anyhow::bail!("invalid window station name: {window_station:?}");
+    }
+    if desktop_name.is_empty() || desktop_name.contains('\0') || desktop_name.contains('\\') {
+        anyhow::bail!("invalid desktop name: {desktop_name:?}");
+    }
+    Ok(to_wide(format!("{window_station}\\{desktop_name}")))
 }
 
 #[cfg(test)]

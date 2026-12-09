@@ -1,12 +1,16 @@
 use super::DesktopPolicy;
 use super::LaunchDesktop;
 use super::PRIVATE_DESKTOP_PREFIX;
+use super::current_window_station_name;
+use super::decode_window_station_name;
+use super::format_startup_desktop_name;
 use super::shared_private_desktop_for_user;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
 use crate::setup::SandboxSetupRequest;
 use crate::setup::SetupRootOverrides;
 use crate::spawn_prep::legacy_session_capability_roots;
 use crate::spawn_prep::prepare_legacy_session_security;
+use crate::winutil::to_wide;
 use anyhow::Result;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::NetworkSandboxPolicy;
@@ -215,6 +219,80 @@ fn legacy_desktop_reuses_only_equivalent_permissions() -> Result<()> {
         name
     );
     assert_eq!(desktop(&[])?.startup_name, name);
+    Ok(())
+}
+
+#[test]
+fn decode_window_station_name_handles_utf16_and_rejects_invalid_inputs() -> Result<()> {
+    assert_eq!(
+        decode_window_station_name(&to_wide("WinSta0"), /*bytes_written*/ 16)?,
+        "WinSta0"
+    );
+    assert_eq!(
+        decode_window_station_name(&to_wide("Service-0x0-3e7$"), /*bytes_written*/ 34)?,
+        "Service-0x0-3e7$"
+    );
+    let mut padded = to_wide("WinSta0");
+    padded.push(0);
+    assert_eq!(
+        decode_window_station_name(&padded, (padded.len() * 2) as u32)?,
+        "WinSta0"
+    );
+
+    for (wide, bytes_written) in [
+        (vec![0u16, 1u16], 0u32),
+        (vec![b'W' as u16, 0u16], 3u32),
+        (vec![b'W' as u16, 0u16], 6u32),
+        (vec![0u16], 2u32),
+        (to_wide("WinSta0\0Extra"), 28u32),
+        (to_wide(r"WinSta0\Default"), 32u32),
+        (vec![0xD800u16, 0u16], 4u32),
+    ] {
+        assert!(
+            decode_window_station_name(&wide, bytes_written).is_err(),
+            "{wide:?} ({bytes_written})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn format_startup_desktop_name_formats_station_and_desktop() -> Result<()> {
+    assert_eq!(
+        format_startup_desktop_name("WinSta0", "CodexSandboxDesktop-abcd")?,
+        to_wide(r"WinSta0\CodexSandboxDesktop-abcd")
+    );
+    assert_eq!(
+        format_startup_desktop_name("Service-0x0-3e7$", "CodexSandboxDesktop-abcd")?,
+        to_wide(r"Service-0x0-3e7$\CodexSandboxDesktop-abcd")
+    );
+
+    for (station, desktop) in [
+        ("", "CodexSandboxDesktop-abcd"),
+        ("WinSta0", ""),
+        (r"WinSta0\Default", "CodexSandboxDesktop-abcd"),
+        ("WinSta0", r"CodexSandboxDesktop-abcd\Default"),
+        ("WinSta\0", "CodexSandboxDesktop-abcd"),
+        ("WinSta0", "CodexSandboxDesktop\0"),
+    ] {
+        assert!(
+            format_startup_desktop_name(station, desktop).is_err(),
+            "({station:?}, {desktop:?})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn launch_desktop_uses_current_window_station() -> Result<()> {
+    let station = current_window_station_name()?;
+    let prepared = LaunchDesktop::prepare(/*logs_base_dir*/ None)?;
+    assert_eq!(
+        prepared.startup_name,
+        to_wide(format!("{station}\\{}", prepared._private_desktop.name))
+    );
+    let opened = LaunchDesktop::open_private(&prepared._private_desktop.name)?;
+    assert_eq!(opened.startup_name, prepared.startup_name);
     Ok(())
 }
 
